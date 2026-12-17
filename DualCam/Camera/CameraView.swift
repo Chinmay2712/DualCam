@@ -7,7 +7,6 @@ import SwiftUI
 struct CameraView: View {
     @ObservedObject var model: CameraModel
     @State private var showSettings = false
-    @State private var showExposure = false
 
     var body: some View {
         GeometryReader { geo in
@@ -21,8 +20,12 @@ struct CameraView: View {
 
                 VStack(spacing: 0) {
                     topBar
-                    if showExposure && !model.isRecording { exposureBar }
-                    summaryLine
+                    if model.showPro {
+                        ProControlsBar(model: model)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    } else {
+                        summaryLine
+                    }
                     Spacer(minLength: 0)
                     bottomControls(width: width)
                 }
@@ -55,9 +58,9 @@ struct CameraView: View {
                     .position(p)
                     .allowsHitTesting(false)
             }
-            if model.aeafLocked {
+            if model.aeafLocked && !model.showPro {
                 VStack {
-                    Text("AE/AF LOCK")
+                    Text(model.aeafLocked ? "AE/AF LOCK" : "")
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 8).padding(.vertical, 4)
                         .background(Color.yellow, in: RoundedRectangle(cornerRadius: 4))
@@ -97,35 +100,20 @@ struct CameraView: View {
                         model.change { $0.resolution = $0.resolution == .uhd4K ? .hd1080 : .uhd4K }
                     }
                     textButton("\(model.info?.fps ?? model.settings.fps)", active: false) { model.cycleFPS() }
-                    iconButton("plusminus.circle", tint: showExposure ? .yellow : .white) {
-                        withAnimation { showExposure.toggle() }
-                    }
                     iconButton("gearshape") { showSettings = true }
+                }
+                // Pro controls stay available while recording.
+                iconButton("slider.horizontal.3", tint: model.showPro ? .yellow : .white) {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        model.showPro.toggle()
+                        if !model.showPro { model.proPanel = nil }
+                    }
                 }
             }
         }
         .padding(.horizontal, 14)
         .frame(height: 44)
         .background(LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom))
-    }
-
-    private var exposureBar: some View {
-        let range = model.info?.exposureBiasRange ?? -2...2
-        let lo = Double(max(range.lowerBound, -3)), hi = Double(min(range.upperBound, 3))
-        return HStack(spacing: 10) {
-            Image(systemName: "sun.min").foregroundStyle(.white)
-            Slider(value: Binding(get: { Double(model.exposureBias) },
-                                  set: { model.setExposure(Float(($0 * 10).rounded() / 10)) }),
-                   in: lo...hi)
-                .tint(.yellow)
-            Image(systemName: "sun.max.fill").foregroundStyle(.yellow)
-            Text(String(format: "%+.1f", model.exposureBias))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.white)
-                .frame(width: 36)
-        }
-        .padding(.horizontal, 16).padding(.vertical, 6)
-        .background(.black.opacity(0.45))
     }
 
     /// e.g. "Vertical 4K · Horizontal 1080p · HDR · Cinematic".

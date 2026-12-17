@@ -55,8 +55,37 @@ struct ZoomPreset: Equatable, Hashable {
     var factor: CGFloat
 }
 
+/// Manual controls the current camera supports, and their ranges.
+struct ManualCaps {
+    var exposure = false
+    var minISO: Float = 50
+    var maxISO: Float = 3200
+    var minShutter: Double = 1.0 / 8000
+    /// Longest shutter that still allows the chosen frame rate.
+    var maxShutter: Double = 1.0 / 30
+    var focus = false
+    var whiteBalance = false
+    /// iPhone lenses have a fixed aperture; this is the active lens's f-number.
+    var aperture: Float = 1.8
+}
+
+/// Live camera readings for the pro controls bar.
+struct LiveReadings: Equatable {
+    var shutter: Double
+    var iso: Float
+    var lensPosition: Float
+    var kelvin: Float
+    var tint: Float
+    var aperture: Float
+}
+
 /// What the camera is actually doing, reported to the UI after every change.
 struct EngineInfo {
+    /// Changes whenever the camera format is re-applied (all controls reset to auto).
+    var configID: Int
+    var manual: ManualCaps
+    /// The small window has its own low-latency frame feed.
+    var previewFeed: Bool
     var device: AVCaptureDevice
     var isFront: Bool
     var formatSize: PixelSize
@@ -111,6 +140,13 @@ final class CameraEngine: NSObject {
     private var settings = CaptureSettings()
     private var torchOn = false
     private var focusLocked = false
+    // Pro controls in effect (session queue); the subject-area reset leaves
+    // these alone.
+    private var exposureManual = false
+    private var focusManual = false
+    private var aeLocked = false
+    private var afLocked = false
+    private var configID = 0
     private var subjectObserver: NSObjectProtocol?
 
     // Data-queue state.
@@ -194,6 +230,14 @@ final class CameraEngine: NSObject {
                 self.hasPreviewOutput = self.safely("preview feed") {
                     self.previewOutput.deliversPreviewSizedOutputBuffers = true
                     self.session.addOutput(self.previewOutput)
+                }
+                // Some phones refuse preview-sized buffers: try full size.
+                if !self.hasPreviewOutput, !self.session.outputs.contains(self.previewOutput),
+                   self.session.canAddOutput(self.previewOutput) {
+                    self.hasPreviewOutput = self.safely("preview feed (full size)") {
+                        self.previewOutput.deliversPreviewSizedOutputBuffers = false
+                        self.session.addOutput(self.previewOutput)
+                    }
                 }
             }
             self.session.commitConfiguration()
@@ -328,6 +372,11 @@ final class CameraEngine: NSObject {
         device.isSubjectAreaChangeMonitoringEnabled = true
         }
         focusLocked = false
+        exposureManual = false
+        focusManual = false
+        aeLocked = false
+        afLocked = false
+        configID += 1
 
         let sub = CMFormatDescriptionGetMediaSubType(format.formatDescription)
         let pf = videoOutput.availableVideoPixelFormatTypes.contains(sub)
@@ -425,7 +474,20 @@ final class CameraEngine: NSObject {
         let hdrOK = cands.contains { $0.isTenBit && $0.supportsHLG && $0.maxFPS >= Double(settings.fps) - 0.01 }
         let isHDR = device.activeColorSpace == .HLG_BT2020
         let sensor: SensorMode = abs(size.width * 3 - size.height * 4) <= size.height / 50 ? .fullSensor : .standard
+        var caps = ManualCaps()
+        let fmt = device.activeFormat
+        caps.exposure = device.isExposureModeSupported(.custom)
+        caps.minISO = fmt.minISO
+        caps.maxISO = fmt.maxISO
+        caps.minShutter = fmt.minExposureDuration.seconds
+        caps.maxShutter = min(fmt.maxExposureDuration.seconds, 1 / Double(max(settings.fps, 1)))
+        caps.focus = device.isLockingFocusWithCustomLensPositionSupported
+        caps.whiteBalance = device.isLockingWhiteBalanceWithCustomDeviceGainsSupported
+        caps.aperture = device.lensAperture
         let info = EngineInfo(
+            configID: configID,
+            manual: caps,
+            previewFeed: hasPreviewOutput,
             device: device,
             isFront: device.position == .front,
             formatSize: size,
@@ -472,14 +534,140 @@ final class CameraEngine: NSObject {
             } else if d.isFocusModeSupported(.continuousAutoFocus) {
                 d.focusMode = .continuousAutoFocus
             }
-            if d.isExposurePointOfInterestSupported { d.exposurePointOfInterest = point }
-            if lock, d.isExposureModeSupported(.autoExpose) {
-                d.exposureMode = .autoExpose
-            } else if d.isExposureModeSupported(.continuousAutoExposure) {
-                d.exposureMode = .continuousAutoExposure
+            self.focusManual = false
+            self.afLocked = lock
+            // Manual exposure stays as set; otherwise meter at the point too.
+            if !self.exposureManual {
+                if d.isExposurePointOfInterestSupported { d.exposurePointOfInterest = point }
+                if lock, d.isExposureModeSupported(.autoExpose) {
+                    d.exposureMode = .autoExpose
+                } else if d.isExposureModeSupported(.continuousAutoExposure) {
+                    d.exposureMode = .continuousAutoExposure
+                }
+                d.setExposureTargetBias(0)
+                self.aeLocked = lock
             }
-            d.setExposureTargetBias(0)
             self.focusLocked = lock
+        }
+    }
+
+    // MARK: Pro controls
+
+    /// Manual shutter (seconds) and ISO. Both nil = automatic exposure. A
+    /// nil one keeps the camera's current value.
+    func setExposure(shutter: Double?, iso: Float?) {
+        withDevice { d in
+            if shutter == nil && iso == nil {
+                self.exposureManual = false
+                self.aeLocked = false
+                if d.isExposureModeSupported(.continuousAutoExposure) {
+                    self.safely("auto exposure") { d.exposureMode = .continuousAutoExposure }
+                }
+                return
+            }
+            guard d.isExposureModeSupported(.custom) else { return }
+            let fmt = d.activeFormat
+            let longest = min(fmt.maxExposureDuration.seconds, 1 / Double(max(self.settings.fps, 1)))
+            var duration = AVCaptureDevice.currentExposureDuration
+            if let shutter {
+                let secs = min(max(shutter, fmt.minExposureDuration.seconds), longest)
+                duration = CMTime(seconds: secs, preferredTimescale: 1_000_000_000)
+            }
+            var isoValue = AVCaptureDevice.currentISO
+            if let iso { isoValue = min(max(iso, fmt.minISO), fmt.maxISO) }
+            if self.safely("manual exposure", {
+                d.setExposureModeCustom(duration: duration, iso: isoValue, completionHandler: nil)
+            }) {
+                self.exposureManual = true
+                self.aeLocked = false
+            }
+        }
+    }
+
+    /// Fixed white balance in Kelvin (+ tint), or nil for automatic.
+    func setWhiteBalance(kelvin: Float?, tint: Float) {
+        withDevice { d in
+            guard let kelvin else {
+                if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    self.safely("auto white balance") { d.whiteBalanceMode = .continuousAutoWhiteBalance }
+                }
+                return
+            }
+            guard d.isLockingWhiteBalanceWithCustomDeviceGainsSupported else { return }
+            var gains = d.deviceWhiteBalanceGains(for: .init(temperature: kelvin, tint: tint))
+            let top = d.maxWhiteBalanceGain
+            gains.redGain = min(max(gains.redGain, 1), top)
+            gains.greenGain = min(max(gains.greenGain, 1), top)
+            gains.blueGain = min(max(gains.blueGain, 1), top)
+            self.safely("white balance") { d.setWhiteBalanceModeLocked(with: gains, completionHandler: nil) }
+        }
+    }
+
+    /// Manual focus, 0 = closest … 1 = farthest, or nil for autofocus.
+    func setLensPosition(_ position: Float?) {
+        withDevice { d in
+            guard let position else {
+                self.focusManual = false
+                self.afLocked = false
+                self.focusLocked = false
+                if d.isFocusModeSupported(.continuousAutoFocus) {
+                    self.safely("autofocus") { d.focusMode = .continuousAutoFocus }
+                }
+                return
+            }
+            guard d.isLockingFocusWithCustomLensPositionSupported else { return }
+            if self.safely("manual focus", { d.setFocusModeLocked(lensPosition: min(max(position, 0), 1), completionHandler: nil) }) {
+                self.focusManual = true
+            }
+        }
+    }
+
+    /// Holds exposure where it is now (AE-L) or goes back to auto.
+    func setAELock(_ on: Bool) {
+        withDevice { d in
+            self.aeLocked = on
+            if !on { self.focusLocked = false }
+            if on, d.isExposureModeSupported(.locked) {
+                self.safely("AE lock") { d.exposureMode = .locked }
+            } else if !on, !self.exposureManual, d.isExposureModeSupported(.continuousAutoExposure) {
+                self.safely("AE unlock") { d.exposureMode = .continuousAutoExposure }
+            }
+        }
+    }
+
+    /// Holds focus where it is now (AF-L) or goes back to autofocus.
+    func setAFLock(_ on: Bool) {
+        withDevice { d in
+            self.afLocked = on
+            if !on { self.focusLocked = false }
+            if on, d.isFocusModeSupported(.locked) {
+                self.safely("AF lock") { d.focusMode = .locked }
+            } else if !on, !self.focusManual, d.isFocusModeSupported(.continuousAutoFocus) {
+                self.safely("AF unlock") { d.focusMode = .continuousAutoFocus }
+            }
+        }
+    }
+
+    /// Current shutter, ISO, focus and white balance, delivered on main.
+    func readLive(_ done: @escaping (LiveReadings) -> Void) {
+        sessionQueue.async {
+            guard let d = self.device else { return }
+            let tt = d.temperatureAndTintValues(for: d.deviceWhiteBalanceGains)
+            let r = LiveReadings(shutter: d.exposureDuration.seconds, iso: d.iso, lensPosition: d.lensPosition,
+                                 kelvin: tt.temperature, tint: tt.tint, aperture: d.lensAperture)
+            DispatchQueue.main.async { done(r) }
+        }
+    }
+
+    /// The window shows a live preview instead; stop the extra frame feed.
+    func removePreviewFeed() {
+        sessionQueue.async {
+            guard self.hasPreviewOutput else { return }
+            self.session.beginConfiguration()
+            self.session.removeOutput(self.previewOutput)
+            self.session.commitConfiguration()
+            self.hasPreviewOutput = false
+            self.publishInfo()
         }
     }
 
@@ -524,10 +712,14 @@ final class CameraEngine: NSObject {
             self.sessionQueue.async {
                 guard !self.focusLocked, let d = self.device, (try? d.lockForConfiguration()) != nil else { return }
                 let centre = CGPoint(x: 0.5, y: 0.5)
-                if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = centre }
-                if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
-                if d.isExposurePointOfInterestSupported { d.exposurePointOfInterest = centre }
-                if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+                if !self.focusManual && !self.afLocked {
+                    if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = centre }
+                    if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+                }
+                if !self.exposureManual && !self.aeLocked {
+                    if d.isExposurePointOfInterestSupported { d.exposurePointOfInterest = centre }
+                    if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+                }
                 d.unlockForConfiguration()
                 DispatchQueue.main.async { self.onSubjectAreaReset?() }
             }
@@ -659,7 +851,7 @@ final class CameraEngine: NSObject {
         }
 
         // Without the separate preview feed, the window shows these frames.
-        guard recording || !hasPreviewOutput else { return }
+        guard recording || (!hasPreviewOutput && frameSink != nil) else { return }
         let second = secondPool.flatMap { cropper.render(pixels, crop: plan.secondCrop, from: $0) }
         if let second, !hasPreviewOutput { frameSink?.show(second, at: time) }
 

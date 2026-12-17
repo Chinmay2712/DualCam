@@ -56,6 +56,11 @@ final class SecondPreviewView: UIView, FrameSink {
     nonisolated(unsafe) private var formatDescription: CMVideoFormatDescription?
     private var angle: CGFloat = 90
     private var mirrored = false
+    /// Preferred source: a second live preview of the camera, cut to the
+    /// horizontal frame. Same low-latency path as the big preview.
+    private(set) var liveLayer: AVCaptureVideoPreviewLayer?
+    /// Camera frame size (landscape), to cut the live view like the recording.
+    private var sourceSize = CGSize(width: 16, height: 9)
 
     override init(frame: CGRect) {
         let d = DisplayView()
@@ -79,8 +84,47 @@ final class SecondPreviewView: UIView, FrameSink {
         setNeedsLayout()
     }
 
+    /// Tries to show a second live view of `session` here. Returns false if
+    /// iOS gives it no camera connection (then the frame feed is used).
+    func attachLive(to session: AVCaptureSession) -> Bool {
+        let live = AVCaptureVideoPreviewLayer(session: session)
+        live.videoGravity = .resizeAspectFill
+        guard let c = live.connection, c.isEnabled else {
+            live.session = nil
+            return false
+        }
+        layer.addSublayer(live)
+        liveLayer = live
+        display.isHidden = true
+        setNeedsLayout()
+        return true
+    }
+
+    func detachLive() {
+        liveLayer?.session = nil
+        liveLayer?.removeFromSuperlayer()
+        liveLayer = nil
+        display.isHidden = false
+        setNeedsLayout()
+    }
+
+    func setSourceSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0, size != sourceSize else { return }
+        sourceSize = size
+        setNeedsLayout()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        if let live = liveLayer {
+            // The whole upright camera frame at window width; the window's
+            // height then shows exactly the horizontal recording's cut.
+            let tall = bounds.width * max(sourceSize.width, sourceSize.height) / min(sourceSize.width, sourceSize.height)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            live.frame = CGRect(x: 0, y: (bounds.height - tall) / 2, width: bounds.width, height: tall)
+            CATransaction.commit()
+        }
         let quarter = Int(angle.rounded()) % 180 != 0
         display.transform = .identity
         display.bounds = quarter

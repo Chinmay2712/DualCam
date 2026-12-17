@@ -125,3 +125,33 @@ final class FormatChooserTests: XCTestCase {
         XCTAssertNil(FormatChooser.choose(formats, fps: 480, hdr: false, sensor: .standard))
     }
 }
+
+final class ManualExposureTests: XCTestCase {
+    func testShutterListFor30fps() {
+        let d = ShutterSpeeds.denominators(fps: 30, minSeconds: 1.0 / 20000, maxSeconds: 1)
+        XCTAssertEqual(d.first, 30)              // never longer than one frame
+        XCTAssertTrue(d.contains(60))            // 180° rule
+        XCTAssertFalse(d.contains(25))
+        XCTAssertEqual(d, d.sorted())
+        XCTAssertEqual(d.last, 10000)
+    }
+
+    func testShutterListRespectsCameraLimits() {
+        let d = ShutterSpeeds.denominators(fps: 24, minSeconds: 1.0 / 4000, maxSeconds: 1)
+        XCTAssertEqual(d.first, 24)
+        XCTAssertTrue(d.contains(48))
+        XCTAssertEqual(d.last, 4000)
+        XCTAssertEqual(ShutterSpeeds.denominators(fps: 120, minSeconds: 1.0 / 8000, maxSeconds: 1).first, 120)
+    }
+
+    func testLabelsAndISO() {
+        XCTAssertEqual(ShutterSpeeds.label(seconds: 1.0 / 50), "1/50")
+        XCTAssertEqual(ShutterSpeeds.compensatedISO(iso: 100, fromSeconds: 1.0 / 50, toSeconds: 1.0 / 100, minISO: 32, maxISO: 3200), 200, accuracy: 0.01)
+        XCTAssertEqual(ShutterSpeeds.compensatedISO(iso: 3000, fromSeconds: 1.0 / 50, toSeconds: 1.0 / 1000, minISO: 32, maxISO: 3200), 3200)
+    }
+
+    func testWhiteBalancePresets() {
+        XCTAssertNil(WhiteBalancePreset.auto.kelvin)
+        XCTAssertEqual(WhiteBalancePreset.daylight.kelvin, 5500)
+    }
+}

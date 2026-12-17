@@ -19,7 +19,32 @@ final class CameraModel: ObservableObject {
     @Published private(set) var torchOn = false
     @Published private(set) var exposureBias: Float = 0
     @Published private(set) var focusPoint: CGPoint?
-    @Published private(set) var aeafLocked = false
+    @Published private(set) var aeLocked = false
+    @Published private(set) var afLocked = false
+    var aeafLocked: Bool { aeLocked && afLocked }
+    /// Pro controls: nil = automatic.
+    @Published private(set) var manualShutter: Double?
+    @Published private(set) var manualISO: Float?
+    @Published private(set) var manualKelvin: Float?
+    @Published private(set) var tint: Float = 0
+    @Published private(set) var wbPreset: WhiteBalancePreset = .auto
+    @Published private(set) var manualFocus: Float?
+    @Published private(set) var live: LiveReadings?
+    @Published var showPro = false { didSet { showPro ? startLiveReadings() : stopLiveReadings() } }
+    @Published var proPanel: ProControl?
+    /// Where the small window's picture comes from (shown in Settings).
+    @Published private(set) var windowSource: WindowSource = .recordingFeed
+
+    enum ProControl: String, CaseIterable, Identifiable {
+        case ev, shutter, iso, wb, focus, aperture
+        var id: String { rawValue }
+    }
+
+    enum WindowSource: String {
+        case live = "Live view"
+        case previewFeed = "Preview feed"
+        case recordingFeed = "Recording feed"
+    }
     @Published private(set) var lastThumbnail: UIImage?
     @Published private(set) var saving = false
     @Published var toast: String?
@@ -35,6 +60,7 @@ final class CameraModel: ObservableObject {
     private var pinchStart: CGFloat?
     private var focusHideWork: DispatchWorkItem?
     private var toastWork: DispatchWorkItem?
+    private var liveTimer: Timer?
     /// Keeps the app running while files are finished and saved after the
     /// user leaves the app mid-recording.
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -69,7 +95,7 @@ final class CameraModel: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self, !self.aeafLocked else { return }
                 self.focusPoint = nil
-                self.exposureBias = 0
+                if self.manualShutter == nil && !self.aeLocked { self.exposureBias = 0 }
             }
         }
         mainView.onTap = { [weak self] p in MainActor.assumeIsolated { self?.focus(at: p, lock: false) } }
@@ -102,6 +128,7 @@ final class CameraModel: ObservableObject {
                     MainActor.assumeIsolated {
                         self.access = ok ? .ready : .failed
                         if !audio { self.show("Microphone is off: videos will have no sound.") }
+                        if ok { self.setUpWindowSource() }
                     }
                 }
                 self.motion.start()
@@ -123,22 +150,55 @@ final class CameraModel: ObservableObject {
 
     private func apply(_ new: EngineInfo) {
         let deviceChanged = info?.device.uniqueID != new.device.uniqueID
+        let reconfigured = info?.configID != new.configID
         info = new
+        secondView.setSourceSize(CGSize(width: new.formatSize.width, height: new.formatSize.height))
+        if windowSource != .live { windowSource = new.previewFeed ? .previewFeed : .recordingFeed }
+        if reconfigured {
+            // A new camera format starts in full auto.
+            manualShutter = nil
+            manualISO = nil
+            manualKelvin = nil
+            wbPreset = .auto
+            tint = 0
+            manualFocus = nil
+            aeLocked = false
+            afLocked = false
+            exposureBias = 0
+        }
         if settings.fps != new.fps { settings.fps = new.fps; persist() }
         if deviceChanged {
             zoom = min(max(1 / new.zoomMultiplier, new.minZoom), new.maxZoom)
-            aeafLocked = false
             focusPoint = nil
-            exposureBias = 0
             followRotation(of: new.device, mirrored: new.isFront)
             if torchOn { engine.setTorch(true) }
         }
-        // Keep the live preview's framing identical to the stabilized recording.
-        if #available(iOS 18.0, *), let c = mainView.previewLayer.connection, c.isVideoStabilizationSupported {
+        // Keep the live previews' framing identical to the stabilized recording.
+        if #available(iOS 18.0, *) {
             let wanted: AVCaptureVideoStabilizationMode = new.stabilization == "Off" ? .off : .previewOptimized
-            if (try? ObjCExceptions.run({ c.preferredVideoStabilizationMode = wanted })) == nil {
-                try? ObjCExceptions.run { c.preferredVideoStabilizationMode = .off }
+            for layer in [mainView.previewLayer, secondView.liveLayer].compactMap({ $0 }) {
+                guard let c = layer.connection, c.isVideoStabilizationSupported else { continue }
+                if (try? ObjCExceptions.run({ c.preferredVideoStabilizationMode = wanted })) == nil {
+                    try? ObjCExceptions.run { c.preferredVideoStabilizationMode = .off }
+                }
             }
+        }
+    }
+
+    /// Prefer a second live view for the small window (no lag, like the big
+    /// preview). If iOS won't give it a camera connection, or it takes the
+    /// big preview's, fall back to the frame feed.
+    private func setUpWindowSource() {
+        guard secondView.liveLayer == nil else { return }
+        if secondView.attachLive(to: engine.session), mainView.previewLayer.connection != nil {
+            windowSource = .live
+            engine.frameSink = nil
+            engine.removePreviewFeed()
+            setPreviewAngle(portraitAngle, mirrored: info?.isFront ?? false)
+            if let info { apply(info) }
+        } else {
+            secondView.detachLive()
+            windowSource = info?.previewFeed == true ? .previewFeed : .recordingFeed
         }
     }
 
@@ -160,6 +220,9 @@ final class CameraModel: ObservableObject {
             c.videoRotationAngle = angle
         }
         secondView.setOrientation(angle: angle, mirrored: mirrored)
+        if let c = secondView.liveLayer?.connection, c.isVideoRotationAngleSupported(angle) {
+            c.videoRotationAngle = angle
+        }
     }
 
     // MARK: Settings
@@ -218,8 +281,12 @@ final class CameraModel: ObservableObject {
         let devicePoint = mainView.previewLayer.captureDevicePointConverted(fromLayerPoint: point)
         engine.focus(at: devicePoint, lock: lock)
         focusPoint = point
-        aeafLocked = lock
-        exposureBias = 0
+        afLocked = lock
+        manualFocus = nil
+        if manualShutter == nil {
+            aeLocked = lock
+            exposureBias = 0
+        }
         focusHideWork?.cancel()
         if !lock {
             let work = DispatchWorkItem { [weak self] in
@@ -237,6 +304,116 @@ final class CameraModel: ObservableObject {
     func setExposure(_ ev: Float) {
         exposureBias = ev
         engine.setExposureBias(ev)
+    }
+
+    // MARK: Pro controls
+
+    var exposureIsManual: Bool { manualShutter != nil }
+
+    /// Shutter speeds to offer (seconds), slowest first.
+    var shutterChoices: [Double] {
+        guard let caps = info?.manual else { return [] }
+        return ShutterSpeeds.denominators(fps: info?.fps ?? 30, minSeconds: caps.minShutter, maxSeconds: caps.maxShutter)
+            .map { 1 / Double($0) }
+    }
+
+    /// Picks a shutter speed. Coming from auto, ISO is set so the picture
+    /// keeps the same brightness.
+    func setShutter(_ seconds: Double) {
+        guard let caps = info?.manual, caps.exposure else { return }
+        let iso = manualISO ?? live.map {
+            ShutterSpeeds.compensatedISO(iso: $0.iso, fromSeconds: $0.shutter, toSeconds: seconds,
+                                         minISO: caps.minISO, maxISO: caps.maxISO)
+        }
+        manualShutter = seconds
+        manualISO = iso ?? caps.minISO
+        aeLocked = false
+        engine.setExposure(shutter: seconds, iso: manualISO)
+    }
+
+    func setISO(_ iso: Float) {
+        guard let caps = info?.manual, caps.exposure else { return }
+        manualISO = min(max(iso, caps.minISO), caps.maxISO)
+        if manualShutter == nil { manualShutter = live?.shutter ?? caps.maxShutter }
+        aeLocked = false
+        engine.setExposure(shutter: manualShutter, iso: manualISO)
+    }
+
+    func autoExposure() {
+        manualShutter = nil
+        manualISO = nil
+        aeLocked = false
+        exposureBias = 0
+        engine.setExposure(shutter: nil, iso: nil)
+        engine.setExposureBias(0)
+    }
+
+    func setWhiteBalance(preset: WhiteBalancePreset) {
+        wbPreset = preset
+        manualKelvin = preset.kelvin
+        if preset == .auto { tint = 0 }
+        engine.setWhiteBalance(kelvin: manualKelvin, tint: tint)
+    }
+
+    func setKelvin(_ k: Float) {
+        wbPreset = WhiteBalancePreset.allCases.first { $0.kelvin == k } ?? .auto
+        manualKelvin = k
+        engine.setWhiteBalance(kelvin: k, tint: tint)
+    }
+
+    func setTint(_ t: Float) {
+        tint = t
+        if manualKelvin == nil { manualKelvin = live?.kelvin ?? 5500 }
+        engine.setWhiteBalance(kelvin: manualKelvin, tint: t)
+    }
+
+    func setFocus(_ position: Float) {
+        manualFocus = position
+        afLocked = false
+        focusPoint = nil
+        engine.setLensPosition(position)
+    }
+
+    func autoFocus() {
+        manualFocus = nil
+        afLocked = false
+        engine.setLensPosition(nil)
+    }
+
+    func toggleAELock() {
+        guard manualShutter == nil else { return }
+        aeLocked.toggle()
+        engine.setAELock(aeLocked)
+        hapticTap()
+    }
+
+    func toggleAFLock() {
+        manualFocus = nil
+        afLocked.toggle()
+        engine.setAFLock(afLocked)
+        hapticTap()
+    }
+
+    private func startLiveReadings() {
+        liveTimer?.invalidate()
+        readLiveNow()
+        liveTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.readLiveNow() }
+        }
+    }
+
+    private func stopLiveReadings() {
+        liveTimer?.invalidate()
+        liveTimer = nil
+    }
+
+    private func readLiveNow() {
+        engine.readLive { [weak self] r in
+            MainActor.assumeIsolated {
+                guard let self, self.live != r else { return }
+                self.live = r
+            }
+        }
     }
 
     // MARK: Recording

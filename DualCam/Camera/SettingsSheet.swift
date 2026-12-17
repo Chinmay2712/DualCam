@@ -65,6 +65,7 @@ struct SettingsSheet: View {
                         }
                         row("Colour", info.hdr ? "HDR · HLG BT.2020 · 10-bit" : "SDR · BT.709")
                         row("Stabilization", info.stabilization)
+                        row("Horizontal preview", model.windowSource.rawValue)
                     }
                 }
             }
