@@ -16,8 +16,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Show Xcode
-        run: xcodebuild -version
+      # Apple Log 2 needs the iOS 26 SDK: use the newest Xcode 26 on the image.
+      - name: Select Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XC" ]; then echo "::error::No Xcode 26 on this runner"; exit 1; fi
+          sudo xcode-select -s "$XC/Contents/Developer"
+          xcodebuild -version
 
       - name: Test core logic
         working-directory: DualCore
