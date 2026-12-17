@@ -135,7 +135,10 @@ final class CameraModel: ObservableObject {
         }
         // Keep the live preview's framing identical to the stabilized recording.
         if #available(iOS 18.0, *), let c = mainView.previewLayer.connection, c.isVideoStabilizationSupported {
-            c.preferredVideoStabilizationMode = new.stabilization == "Off" ? .off : .previewOptimized
+            let wanted: AVCaptureVideoStabilizationMode = new.stabilization == "Off" ? .off : .previewOptimized
+            if (try? ObjCExceptions.run({ c.preferredVideoStabilizationMode = wanted })) == nil {
+                try? ObjCExceptions.run { c.preferredVideoStabilizationMode = .off }
+            }
         }
     }
 

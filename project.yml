@@ -51,6 +51,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
+        SWIFT_OBJC_BRIDGING_HEADER: DualCam/Support/DualCam-Bridging-Header.h
         ENABLE_PREVIEWS: YES
     scheme:
       testTargets: []

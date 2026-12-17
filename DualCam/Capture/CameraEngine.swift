@@ -187,11 +187,14 @@ final class CameraEngine: NSObject {
             self.audioOutput.setSampleBufferDelegate(self, queue: self.dataQueue)
             if self.session.canAddOutput(self.audioOutput) { self.session.addOutput(self.audioOutput) }
             self.previewOutput.alwaysDiscardsLateVideoFrames = true
-            self.previewOutput.deliversPreviewSizedOutputBuffers = true
             self.previewOutput.setSampleBufferDelegate(self, queue: self.previewQueue)
             if self.session.canAddOutput(self.previewOutput) {
-                self.session.addOutput(self.previewOutput)
-                self.hasPreviewOutput = true
+                // Optional: if the phone refuses any of this, the small window
+                // just shows the recording feed (as in earlier builds).
+                self.hasPreviewOutput = self.safely("preview feed") {
+                    self.previewOutput.deliversPreviewSizedOutputBuffers = true
+                    self.session.addOutput(self.previewOutput)
+                }
             }
             self.session.commitConfiguration()
             if let clock = self.session.synchronizationClock { self.syncClock = clock }
@@ -299,7 +302,12 @@ final class CameraEngine: NSObject {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         guard (try? device.lockForConfiguration()) != nil else { return }
-        device.activeFormat = format
+        defer { device.unlockForConfiguration() }
+        let formatSet = safely("camera format") {
+            device.activeFormat = format
+        }
+        guard formatSet else { return }
+        safely("camera settings") {
         if choice.hdr, format.supportedColorSpaces.contains(.HLG_BT2020) {
             device.activeColorSpace = .HLG_BT2020
         } else if format.supportedColorSpaces.contains(.sRGB) {
@@ -318,22 +326,28 @@ final class CameraEngine: NSObject {
         if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
         if device.isSmoothAutoFocusSupported { device.isSmoothAutoFocusEnabled = true }
         device.isSubjectAreaChangeMonitoringEnabled = true
-        device.unlockForConfiguration()
+        }
         focusLocked = false
 
         let sub = CMFormatDescriptionGetMediaSubType(format.formatDescription)
         let pf = videoOutput.availableVideoPixelFormatTypes.contains(sub)
             ? sub : (choice.hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
-        videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pf]
+        safely("recording pixel format") {
+            videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pf]
+        }
         if hasPreviewOutput {
             let ppf = previewOutput.availableVideoPixelFormatTypes.contains(pf) ? pf : previewOutput.availableVideoPixelFormatTypes.first ?? pf
-            previewOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: ppf]
+            safely("preview pixel format") {
+                previewOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: ppf]
+            }
         }
         for output in [videoOutput, previewOutput] {
             if let c = output.connection(with: .video), c.isVideoMirroringSupported {
                 // Recordings are kept un-mirrored (true view); only the preview mirrors.
-                c.automaticallyAdjustsVideoMirroring = false
-                c.isVideoMirrored = false
+                safely("mirroring") {
+                    c.automaticallyAdjustsVideoMirroring = false
+                    c.isVideoMirrored = false
+                }
             }
         }
         applyStabilization()
@@ -347,18 +361,39 @@ final class CameraEngine: NSObject {
             appliedStabilization = .off
             return
         }
-        let mode = settings.stabilization.modes.first { device.activeFormat.isVideoStabilizationModeSupported($0) } ?? .off
-        c.preferredVideoStabilizationMode = mode
+        // Try the wanted mode, then each weaker one, then off.
+        var mode: AVCaptureVideoStabilizationMode = .off
+        for m in settings.stabilization.modes where device.activeFormat.isVideoStabilizationModeSupported(m) {
+            if safely("stabilization", { c.preferredVideoStabilizationMode = m }) {
+                mode = m
+                break
+            }
+        }
+        if mode == .off { safely("stabilization off") { c.preferredVideoStabilizationMode = .off } }
         appliedStabilization = mode
 
         // The small window: low-latency preview stabilization when the
-        // recording is stabilized, so it looks the same but keeps up.
+        // recording is stabilized, so it looks the same but keeps up. iOS
+        // only allows it on some feeds, so fall back to none if refused.
         if hasPreviewOutput, let pc = previewOutput.connection(with: .video), pc.isVideoStabilizationSupported {
-            var previewMode: AVCaptureVideoStabilizationMode = .off
+            var previewSet = false
             if mode != .off, #available(iOS 18.0, *), device.activeFormat.isVideoStabilizationModeSupported(.previewOptimized) {
-                previewMode = .previewOptimized
+                previewSet = safely("preview stabilization") { pc.preferredVideoStabilizationMode = .previewOptimized }
             }
-            pc.preferredVideoStabilizationMode = previewMode
+            if !previewSet { safely("preview stabilization off") { pc.preferredVideoStabilizationMode = .off } }
+        }
+    }
+
+    /// Runs camera configuration that AVFoundation may reject by raising an
+    /// Objective-C exception (which would otherwise end the app).
+    @discardableResult
+    private func safely(_ what: String, _ body: () -> Void) -> Bool {
+        do {
+            try ObjCExceptions.run(body)
+            return true
+        } catch {
+            NSLog("DualCam: %@ refused: %@", what, error.localizedDescription)
+            return false
         }
     }
 
