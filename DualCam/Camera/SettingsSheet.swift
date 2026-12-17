@@ -24,7 +24,7 @@ struct SettingsSheet: View {
                 } header: {
                     Text("Recording")
                 } footer: {
-                    Text("Frame rates and HDR that your camera can't do with the current settings fall back automatically. Cinematic and Enhanced stabilization crop in more and make the small horizontal preview lag slightly behind.")
+                    Text("Frame rates and HDR that your camera can't do with the current settings fall back automatically. Cinematic and Enhanced stabilization crop in a little more for a steadier picture.")
                 }
 
                 Section {

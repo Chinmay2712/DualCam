@@ -93,6 +93,16 @@ final class CameraEngine: NSObject {
     private let dataQueue = DispatchQueue(label: "dualcam.data", qos: .userInitiated)
     private let videoOutput = AVCaptureVideoDataOutput()
     private let audioOutput = AVCaptureAudioDataOutput()
+    /// Low-latency feed for the small horizontal window. The recording output
+    /// can be ~1 s behind with Cinematic/Enhanced stabilization; this one uses
+    /// preview stabilization (or none), so the window keeps up like the main
+    /// preview does.
+    private let previewOutput = AVCaptureVideoDataOutput()
+    private let previewQueue = DispatchQueue(label: "dualcam.preview", qos: .userInteractive)
+    private var hasPreviewOutput = false
+    /// Clock the sample timestamps are on; used to mark when record/stop
+    /// were pressed.
+    private var syncClock: CMClock = CMClockGetHostTimeClock()
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
 
@@ -115,6 +125,14 @@ final class CameraEngine: NSObject {
     private var pendingStart: PendingStart?
     private var audioHint: CMFormatDescription?
     private var lastTick: CMTime = .invalid
+    private var stopAt: CMTime = .invalid
+    private var stopWork: DispatchWorkItem?
+
+    // Preview-queue state.
+    private let previewCropper = FrameCropper()
+    private var previewPlan: DualPlan?
+    private var previewFormat: OSType = 0
+    private var previewPool: CVPixelBufferPool?
 
     private struct PendingStart {
         var rotation: Int
@@ -124,8 +142,9 @@ final class CameraEngine: NSObject {
         var bitrate: Int
         var audioSettings: [String: Any]?
         var hasAudio: Bool
+        /// When record was pressed, on `syncClock`.
+        var startTime: CMTime
     }
-    private var pendingSince: CMTime = .invalid
 
     /// Set from the main thread before the session starts.
     var frameSink: FrameSink?
@@ -167,7 +186,15 @@ final class CameraEngine: NSObject {
             if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput) }
             self.audioOutput.setSampleBufferDelegate(self, queue: self.dataQueue)
             if self.session.canAddOutput(self.audioOutput) { self.session.addOutput(self.audioOutput) }
+            self.previewOutput.alwaysDiscardsLateVideoFrames = true
+            self.previewOutput.deliversPreviewSizedOutputBuffers = true
+            self.previewOutput.setSampleBufferDelegate(self, queue: self.previewQueue)
+            if self.session.canAddOutput(self.previewOutput) {
+                self.session.addOutput(self.previewOutput)
+                self.hasPreviewOutput = true
+            }
             self.session.commitConfiguration()
+            if let clock = self.session.synchronizationClock { self.syncClock = clock }
 
             self.observeSession()
             self.applyFormat(resetZoom: true)
@@ -298,10 +325,16 @@ final class CameraEngine: NSObject {
         let pf = videoOutput.availableVideoPixelFormatTypes.contains(sub)
             ? sub : (choice.hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pf]
-        if let c = videoOutput.connection(with: .video), c.isVideoMirroringSupported {
-            // Recordings are kept un-mirrored (true view); only the preview mirrors.
-            c.automaticallyAdjustsVideoMirroring = false
-            c.isVideoMirrored = false
+        if hasPreviewOutput {
+            let ppf = previewOutput.availableVideoPixelFormatTypes.contains(pf) ? pf : previewOutput.availableVideoPixelFormatTypes.first ?? pf
+            previewOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: ppf]
+        }
+        for output in [videoOutput, previewOutput] {
+            if let c = output.connection(with: .video), c.isVideoMirroringSupported {
+                // Recordings are kept un-mirrored (true view); only the preview mirrors.
+                c.automaticallyAdjustsVideoMirroring = false
+                c.isVideoMirrored = false
+            }
         }
         applyStabilization()
         reapplyTorch()
@@ -317,6 +350,16 @@ final class CameraEngine: NSObject {
         let mode = settings.stabilization.modes.first { device.activeFormat.isVideoStabilizationModeSupported($0) } ?? .off
         c.preferredVideoStabilizationMode = mode
         appliedStabilization = mode
+
+        // The small window: low-latency preview stabilization when the
+        // recording is stabilized, so it looks the same but keeps up.
+        if hasPreviewOutput, let pc = previewOutput.connection(with: .video), pc.isVideoStabilizationSupported {
+            var previewMode: AVCaptureVideoStabilizationMode = .off
+            if mode != .off, #available(iOS 18.0, *), device.activeFormat.isVideoStabilizationModeSupported(.previewOptimized) {
+                previewMode = .previewOptimized
+            }
+            pc.preferredVideoStabilizationMode = previewMode
+        }
     }
 
     static func zoomMultiplier(_ device: AVCaptureDevice) -> CGFloat {
@@ -474,11 +517,11 @@ final class CameraEngine: NSObject {
             let audio = self.audioInput == nil ? nil : self.audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov) as? [String: Any]
             let pending = PendingStart(rotation: rotation, fps: self.settings.fps, hdr: self.device?.activeColorSpace == .HLG_BT2020,
                                        hevc: hevc, bitrate: bitrate, audioSettings: audio,
-                                       hasAudio: self.audioInput != nil)
+                                       hasAudio: self.audioInput != nil, startTime: CMClockGetTime(self.syncClock))
             self.dataQueue.async {
                 guard self.recorder == nil else { return }
                 self.pendingStart = pending
-                self.pendingSince = .invalid
+                self.tryBeginRecording()
             }
         }
     }
@@ -486,20 +529,50 @@ final class CameraEngine: NSObject {
     /// Stops (or cancels a start that has not begun yet). Always reports back
     /// through `onRecordingFinished`. Goes through the session queue so it is
     /// ordered after any `startRecording` call.
+    ///
+    /// The files end at the moment stop was pressed. Stabilized frames arrive
+    /// late, so the recorder keeps taking frames until the first one from
+    /// after that moment shows up (or 3 s pass, e.g. when the camera stopped).
     func stopRecording() {
         sessionQueue.async {
+            let now = CMClockGetTime(self.syncClock)
             self.dataQueue.async {
                 guard let recorder = self.recorder else {
                     self.pendingStart = nil
                     DispatchQueue.main.async { self.onRecordingFinished?(.failure(RecorderError.cancelled)) }
                     return
                 }
-                self.recorder = nil
-                recorder.finish { result in
-                    DispatchQueue.main.async { self.onRecordingFinished?(result) }
-                }
+                guard !self.stopAt.isValid else { return }
+                self.stopAt = now
+                recorder.endTime = now
+                let work = DispatchWorkItem { [weak self] in self?.finishRecording() }
+                self.stopWork = work
+                self.dataQueue.asyncAfter(deadline: .now() + 3, execute: work)
             }
         }
+    }
+
+    /// Closes the files now. Data queue.
+    private func finishRecording() {
+        stopWork?.cancel()
+        stopWork = nil
+        stopAt = .invalid
+        guard let recorder else { return }
+        self.recorder = nil
+        recorder.finish { result in
+            DispatchQueue.main.async { self.onRecordingFinished?(result) }
+        }
+    }
+
+    /// Starts the writers once the frame plan and (briefly) the first
+    /// microphone buffer are there: the audio track must exist before writing
+    /// starts or the files are silent. Data queue.
+    private func tryBeginRecording() {
+        guard let p = pendingStart, recorder == nil, let plan else { return }
+        let waited = (CMClockGetTime(syncClock) - p.startTime).seconds
+        if p.hasAudio && audioHint == nil && waited < 0.5 { return }
+        pendingStart = nil
+        beginRecording(p, plan: plan)
     }
 
     private func beginRecording(_ p: PendingStart, plan: DualPlan) {
@@ -507,8 +580,11 @@ final class CameraEngine: NSObject {
                                     hevc: p.hevc, recommendedBitrate: p.bitrate,
                                     audioSettings: p.audioSettings, audioFormatHint: audioInput == nil ? nil : audioHint)
         do {
-            recorder = try DualRecorder(config: config, folder: FileManager.default.temporaryDirectory)
+            let r = try DualRecorder(config: config, folder: FileManager.default.temporaryDirectory)
+            guard r.start(at: p.startTime) else { throw RecorderError.writerFailed }
+            recorder = r
             lastTick = .invalid
+            stopAt = .invalid
             DispatchQueue.main.async { self.onRecordingStarted?() }
         } catch {
             DispatchQueue.main.async { self.onRecordingFinished?(.failure(error)) }
@@ -538,28 +614,28 @@ final class CameraEngine: NSObject {
         }
         guard let plan else { return }
 
-        let second = secondPool.flatMap { cropper.render(pixels, crop: plan.secondCrop, from: $0) }
-        if let second { frameSink?.show(second, at: time) }
+        tryBeginRecording()
+        let recording = recorder != nil && time >= (recorder?.startTime ?? .positiveInfinity)
 
-        if let p = pendingStart {
-            if !pendingSince.isValid { pendingSince = time }
-            // Wait (briefly) for the first microphone buffer: the audio track
-            // must be set up before writing starts or the files are silent.
-            let waitingForMic = p.hasAudio && audioHint == nil && (time - pendingSince).seconds < 0.5
-            if !waitingForMic {
-                pendingStart = nil
-                beginRecording(p, plan: plan)
-            }
+        // First frame from after the stop press: the files are complete.
+        if let recorder, stopAt.isValid, time > stopAt, recorder.state == .writing {
+            finishRecording()
+            return
         }
-        guard let recorder else { return }
+
+        // Without the separate preview feed, the window shows these frames.
+        guard recording || !hasPreviewOutput else { return }
+        let second = secondPool.flatMap { cropper.render(pixels, crop: plan.secondCrop, from: $0) }
+        if let second, !hasPreviewOutput { frameSink?.show(second, at: time) }
+
+        guard recording, let recorder else { return }
         let main: CVPixelBuffer? = plan.mainIsPassThrough
             ? pixels
             : mainPool.flatMap { cropper.render(pixels, crop: plan.mainCrop, from: $0) }
         recorder.appendVideo(main: main, second: second, at: time)
 
         if recorder.state == .failed {
-            self.recorder = nil
-            recorder.finish { result in DispatchQueue.main.async { self.onRecordingFinished?(result) } }
+            finishRecording()
             return
         }
         if !lastTick.isValid || (time - lastTick).seconds >= 0.25 {
@@ -571,7 +647,27 @@ final class CameraEngine: NSObject {
 
     fileprivate func handleAudio(_ sample: CMSampleBuffer) {
         if let fd = CMSampleBufferGetFormatDescription(sample) { audioHint = fd }
+        tryBeginRecording()
         recorder?.appendAudio(sample)
+    }
+
+    /// Preview queue: crop the low-latency feed the same way as the second
+    /// recording and show it in the small window.
+    fileprivate func handlePreview(_ sample: CMSampleBuffer) {
+        guard let pixels = CMSampleBufferGetImageBuffer(sample) else { return }
+        let size = PixelSize(CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels))
+        guard size.width >= size.height else { return }
+        let format = CVPixelBufferGetPixelFormatType(pixels)
+        if previewPlan?.source != size || format != previewFormat {
+            // Second-recording cut at preview size (never upscaled).
+            let p = DualPlan(source: size, main: .hd1080)
+            previewPlan = p
+            previewFormat = format
+            previewPool = FrameCropper.makePool(size: p.secondOutput, pixelFormat: format, minimumCount: 4)
+        }
+        guard let plan = previewPlan, let pool = previewPool,
+              let second = previewCropper.render(pixels, crop: plan.secondCrop, from: pool) else { return }
+        frameSink?.show(second, at: CMSampleBufferGetPresentationTimeStamp(sample))
     }
 }
 
@@ -579,6 +675,8 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureA
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === videoOutput {
             handleVideo(sampleBuffer)
+        } else if output === previewOutput {
+            handlePreview(sampleBuffer)
         } else {
             handleAudio(sampleBuffer)
         }

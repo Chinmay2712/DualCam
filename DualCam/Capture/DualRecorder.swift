@@ -27,7 +27,7 @@ struct RecorderConfig {
 /// that start at the same timestamp and get the same audio, so the two files
 /// line up frame for frame. Use from one serial queue only.
 final class DualRecorder {
-    enum State { case waitingForFirstFrame, writing, finishing, finished, failed }
+    enum State { case notStarted, writing, finishing, finished, failed }
 
     private let config: RecorderConfig
     private let mainWriter: AVAssetWriter
@@ -38,9 +38,16 @@ final class DualRecorder {
     private let secondAdaptor: AVAssetWriterInputPixelBufferAdaptor
     private var mainAudio: AVAssetWriterInput?
     private var secondAudio: AVAssetWriterInput?
+    // Sound arrives on time while stabilized frames come up to ~1 s late, so
+    // the writer may briefly not take more sound; hold it here, never drop it.
+    private var mainAudioQueue: [CMSampleBuffer] = []
+    private var secondAudioQueue: [CMSampleBuffer] = []
 
-    private(set) var state: State = .waitingForFirstFrame
+    private(set) var state: State = .notStarted
     private(set) var startTime: CMTime = .invalid
+    /// Moment the user pressed stop. Audio after it is dropped; video stops
+    /// at the first frame after it (stabilized frames arrive up to ~1 s late).
+    var endTime: CMTime = .invalid
     private(set) var lastTime: CMTime = .invalid
     private(set) var droppedFrames = 0
     let mainURL: URL
@@ -88,19 +95,25 @@ final class DualRecorder {
         }
     }
 
-    /// Appends one frame to both files. The first call starts both writers.
-    func appendVideo(main: CVPixelBuffer?, second: CVPixelBuffer?, at time: CMTime) {
-        if state == .waitingForFirstFrame {
-            guard mainWriter.startWriting(), secondWriter.startWriting() else {
-                state = .failed
-                return
-            }
-            mainWriter.startSession(atSourceTime: time)
-            secondWriter.startSession(atSourceTime: time)
-            startTime = time
-            state = .writing
+    /// Starts both files at `time`, the moment the user pressed record (on
+    /// the capture clock), so sound and picture both begin exactly there even
+    /// when stabilized frames arrive late.
+    func start(at time: CMTime) -> Bool {
+        guard state == .notStarted else { return false }
+        guard mainWriter.startWriting(), secondWriter.startWriting() else {
+            state = .failed
+            return false
         }
-        guard state == .writing else { return }
+        mainWriter.startSession(atSourceTime: time)
+        secondWriter.startSession(atSourceTime: time)
+        startTime = time
+        state = .writing
+        return true
+    }
+
+    /// Appends one frame to both files (frames before the start are skipped).
+    func appendVideo(main: CVPixelBuffer?, second: CVPixelBuffer?, at time: CMTime) {
+        guard state == .writing, time >= startTime else { return }
         if mainWriter.status == .failed || secondWriter.status == .failed {
             state = .failed
             return
@@ -112,14 +125,34 @@ final class DualRecorder {
             if secondVideo.isReadyForMoreMediaData { secondAdaptor.append(second, withPresentationTime: time) } else { droppedFrames += 1 }
         }
         lastTime = time
+        drainAudio()
     }
 
     func appendAudio(_ buffer: CMSampleBuffer) {
         guard state == .writing else { return }
         let t = CMSampleBufferGetPresentationTimeStamp(buffer)
         guard t >= startTime else { return }
-        if let a = mainAudio, a.isReadyForMoreMediaData { a.append(buffer) }
-        if let a = secondAudio, a.isReadyForMoreMediaData { a.append(buffer) }
+        if endTime.isValid && t > endTime { return }
+        if mainAudio != nil { mainAudioQueue.append(buffer) }
+        if secondAudio != nil { secondAudioQueue.append(buffer) }
+        drainAudio()
+    }
+
+    private func drainAudio() {
+        Self.drain(&mainAudioQueue, into: mainAudio)
+        Self.drain(&secondAudioQueue, into: secondAudio)
+    }
+
+    private static func drain(_ queue: inout [CMSampleBuffer], into input: AVAssetWriterInput?) {
+        guard let input else { queue.removeAll(); return }
+        var sent = 0
+        while sent < queue.count, input.isReadyForMoreMediaData {
+            input.append(queue[sent])
+            sent += 1
+        }
+        queue.removeFirst(sent)
+        // ~8 s of sound at most; past that the writer is stuck anyway.
+        if queue.count > 400 { queue.removeFirst(queue.count - 400) }
     }
 
     var duration: Double {
@@ -129,10 +162,11 @@ final class DualRecorder {
 
     /// Closes both files. Calls back on an arbitrary queue.
     func finish(_ done: @escaping (Result<RecordedPair, Error>) -> Void) {
-        guard state == .writing else {
+        guard state == .writing, lastTime.isValid else {
+            if state == .writing { state = .notStarted }   // no picture at all: discard
             let wasFailed = state == .failed
             state = .finished
-            mainWriter.cancelWriting(); secondWriter.cancelWriting()
+            for w in [mainWriter, secondWriter] where w.status == .writing { w.cancelWriting() }
             try? FileManager.default.removeItem(at: mainURL)
             try? FileManager.default.removeItem(at: secondURL)
             let error: Error = wasFailed ? (mainWriter.error ?? secondWriter.error ?? RecorderError.writerFailed) : RecorderError.tooShort
@@ -140,6 +174,8 @@ final class DualRecorder {
             return
         }
         state = .finishing
+        drainAudio()
+        mainAudioQueue.removeAll(); secondAudioQueue.removeAll()
         [mainVideo, secondVideo].forEach { $0.markAsFinished() }
         [mainAudio, secondAudio].forEach { $0?.markAsFinished() }
 
