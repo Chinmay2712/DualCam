@@ -1,0 +1,62 @@
+name: iOS build
+
+# Builds an unsigned .ipa on a GitHub-hosted Mac. Download it from the run's
+# "Artifacts" section and install it with Sideloadly (signs it with your Apple ID).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Show Xcode
+        run: xcodebuild -version
+
+      - name: Test core logic
+        working-directory: DualCore
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee ../test.log
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build app (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild -project DualCam.xcodeproj -scheme DualCam -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD" || true
+          test -d build/Build/Products/Release-iphoneos/DualCam.app
+
+      # Shows the error lines on the run's summary page (readable without
+      # opening the full log).
+      - name: Summarise errors
+        if: failure()
+        run: |
+          for f in test.log build.log; do
+            [ -f "$f" ] || continue
+            grep -E "error:|Error:|XCTAssert|failed|FAILED" "$f" | sort -u | head -40 | while IFS= read -r line; do
+              echo "::error title=$f::${line:0:400}"
+            done
+          done
+
+      - name: Package .ipa
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/DualCam.app Payload/
+          zip -qr DualCam.ipa Payload
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: DualCam-ios
+          path: DualCam.ipa
+          retention-days: 30
