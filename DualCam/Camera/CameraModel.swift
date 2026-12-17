@@ -62,7 +62,7 @@ final class CameraModel: ObservableObject {
         engine.onRecordingFinished = { [weak self] r in MainActor.assumeIsolated { self?.finished(r) } }
         engine.onInterrupted = { [weak self] in
             MainActor.assumeIsolated {
-                self?.requestStop()
+                _ = self?.requestStop()
             }
         }
         engine.onSubjectAreaReset = { [weak self] in

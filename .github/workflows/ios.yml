@@ -35,7 +35,10 @@ jobs:
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD" || true
-          test -d build/Build/Products/Release-iphoneos/DualCam.app
+          # xcodebuild leaves an empty .app behind on failure, so check the
+          # result line and the app binary itself.
+          grep -q "BUILD SUCCEEDED" build.log || { echo '::error::xcodebuild failed'; exit 1; }
+          test -f build/Build/Products/Release-iphoneos/DualCam.app/DualCam
 
       # Shows the error lines on the run's summary page (readable without
       # opening the full log).
