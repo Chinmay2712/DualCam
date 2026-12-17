@@ -185,21 +185,10 @@ final class CameraModel: ObservableObject {
         }
     }
 
-    /// Prefer a second live view for the small window (no lag, like the big
-    /// preview). If iOS won't give it a camera connection, or it takes the
-    /// big preview's, fall back to the frame feed.
+    /// The window always uses the frame feed: a second live view takes the
+    /// camera away from the big preview on some iPhones (it goes black).
     private func setUpWindowSource() {
-        guard secondView.liveLayer == nil else { return }
-        if secondView.attachLive(to: engine.session), mainView.previewLayer.connection != nil {
-            windowSource = .live
-            engine.frameSink = nil
-            engine.removePreviewFeed()
-            setPreviewAngle(portraitAngle, mirrored: info?.isFront ?? false)
-            if let info { apply(info) }
-        } else {
-            secondView.detachLive()
-            windowSource = info?.previewFeed == true ? .previewFeed : .recordingFeed
-        }
+        windowSource = info?.previewFeed == true ? .previewFeed : .recordingFeed
     }
 
     /// The UI is portrait-only, so the preview angle only changes with the
