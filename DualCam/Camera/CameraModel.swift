@@ -237,6 +237,22 @@ final class CameraModel: ObservableObject {
         change { $0.fps = next }
     }
 
+    /// SDR / HDR / Apple Log / Apple Log 2.
+    func setColor(_ c: ColorMode) {
+        change {
+            $0.logMode = c.isLog ? c : nil
+            $0.hdr = c != .sdr
+        }
+        if c.isLog { show("Log looks flat and grey on screen. Grade it in an editor (or apply a LUT).") }
+    }
+
+    func cycleColor() {
+        let modes = info?.colorModes ?? [.sdr, .hlg]
+        guard !modes.isEmpty else { return }
+        let i = modes.firstIndex(of: settings.color) ?? -1
+        setColor(modes[(i + 1) % modes.count])
+    }
+
     func toggleTorch() {
         torchOn.toggle()
         engine.setTorch(torchOn)

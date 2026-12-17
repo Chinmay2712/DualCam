@@ -155,3 +155,33 @@ final class ManualExposureTests: XCTestCase {
         XCTAssertEqual(WhiteBalancePreset.daylight.kelvin, 5500)
     }
 }
+
+final class ColorModeTests: XCTestCase {
+    private func f(_ i: Int, tenBit: Bool, hlg: Bool = false, is422: Bool = false, log: Bool = false, log2: Bool = false) -> FormatCandidate {
+        FormatCandidate(index: i, size: PixelSize(3840, 2160), minFPS: 1, maxFPS: 30, isTenBit: tenBit,
+                        supportsHLG: hlg, stabilizationScore: 0, isBinned: false,
+                        is422: is422, supportsLog: log, supportsLog2: log2)
+    }
+
+    func testLog2FallsBackStepByStep() {
+        let sdr = f(0, tenBit: false), hlg = f(1, tenBit: true, hlg: true)
+        let log = f(2, tenBit: true, is422: true, log: true)
+        let log2 = f(3, tenBit: true, is422: true, log: true, log2: true)
+        XCTAssertEqual(FormatChooser.choose([sdr, hlg, log, log2], fps: 30, color: .appleLog2, sensor: .standard)?.index, 3)
+        XCTAssertEqual(FormatChooser.choose([sdr, hlg, log], fps: 30, color: .appleLog2, sensor: .standard)?.color, .appleLog)
+        XCTAssertEqual(FormatChooser.choose([sdr, hlg], fps: 30, color: .appleLog2, sensor: .standard)?.color, .hlg)
+        XCTAssertEqual(FormatChooser.choose([sdr], fps: 30, color: .appleLog2, sensor: .standard)?.color, .sdr)
+    }
+
+    func testHDRAndSDRSkip422Formats() {
+        let hlg422 = f(0, tenBit: true, hlg: true, is422: true, log: true)
+        let hlg = f(1, tenBit: true, hlg: true)
+        XCTAssertEqual(FormatChooser.choose([hlg422, hlg], fps: 30, hdr: true, sensor: .standard)?.index, 1)
+        XCTAssertEqual(FormatChooser.availableColorModes([hlg422, hlg], fps: 30), [.hlg, .appleLog])
+    }
+
+    func testLogPrefers420() {
+        let a = f(0, tenBit: true, is422: true, log: true), b = f(1, tenBit: true, log: true)
+        XCTAssertEqual(FormatChooser.choose([a, b], fps: 30, color: .appleLog, sensor: .standard)?.index, 1)
+    }
+}

@@ -16,6 +16,8 @@ struct RecorderConfig {
     var roles: RecordingRoles
     var fps: Int
     var hdr: Bool
+    /// Apple Log / Log 2: keep the camera's own colour tags.
+    var log: Bool = false
     var hevc: Bool
     /// Bitrate the system recommends for the full camera frame (0 if none).
     var recommendedBitrate: Int
@@ -203,8 +205,10 @@ final class DualRecorder {
         } else {
             bitrate = fallbackBitrate(size: size, fps: c.fps, hevc: hevc)
         }
+        // Flat log pictures keep more fine detail for grading: give them more room.
+        let rate = c.log ? bitrate * 3 / 2 : bitrate
         var compression: [String: Any] = [
-            AVVideoAverageBitRateKey: bitrate,
+            AVVideoAverageBitRateKey: rate,
             AVVideoExpectedSourceFrameRateKey: c.fps,
             AVVideoMaxKeyFrameIntervalKey: c.fps,
         ]
@@ -222,13 +226,16 @@ final class DualRecorder {
             AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
             AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
         ]
-        return [
+        var settings: [String: Any] = [
             AVVideoCodecKey: hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: size.width,
             AVVideoHeightKey: size.height,
-            AVVideoColorPropertiesKey: color,
             AVVideoCompressionPropertiesKey: compression,
         ]
+        // Log has no standard tag here: the frames carry the camera's own
+        // Apple Log tags, which the encoder copies when none are forced.
+        if !c.log { settings[AVVideoColorPropertiesKey] = color }
+        return settings
     }
 
     static func fallbackAudioSettings(_ hint: CMFormatDescription) -> [String: Any] {

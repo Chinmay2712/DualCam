@@ -47,6 +47,33 @@ struct CaptureSettings: Equatable, Codable {
     var sensor: SensorMode = .standard
     var stabilization: StabilizationChoice = .standard
     var hevc = true
+    /// Apple Log / Apple Log 2 instead of `hdr` (nil = use `hdr`). Optional
+    /// so settings saved by older versions still load.
+    var logMode: ColorMode?
+
+    var color: ColorMode { logMode ?? (hdr ? .hlg : .sdr) }
+}
+
+extension ColorMode {
+    var captureColorSpace: AVCaptureColorSpace {
+        switch self {
+        case .sdr: return .sRGB
+        case .hlg: return .HLG_BT2020
+        case .appleLog: return .appleLog
+        case .appleLog2:
+            if #available(iOS 26.0, *) { return .appleLog2 }
+            return .appleLog
+        }
+    }
+
+    static func from(_ space: AVCaptureColorSpace) -> ColorMode {
+        if #available(iOS 26.0, *), space == .appleLog2 { return .appleLog2 }
+        switch space {
+        case .HLG_BT2020: return .hlg
+        case .appleLog: return .appleLog
+        default: return .sdr
+        }
+    }
 }
 
 /// One lens button: what it says (0.5, 1, 2, 5) and the device zoom factor.
@@ -91,6 +118,9 @@ struct EngineInfo {
     var formatSize: PixelSize
     var plan: DualPlan
     var hdr: Bool
+    /// What is actually being recorded, and what this camera offers.
+    var color: ColorMode
+    var colorModes: [ColorMode]
     var sensor: SensorMode
     var fps: Int
     var fpsOptions: [Int]
@@ -168,12 +198,15 @@ final class CameraEngine: NSObject {
     private let previewCropper = FrameCropper()
     private var previewPlan: DualPlan?
     private var previewFormat: OSType = 0
+    /// Main recording uses the camera's own buffers (no crop, no conversion).
+    private var mainPassThrough = false
     private var previewPool: CVPixelBufferPool?
 
     private struct PendingStart {
         var rotation: Int
         var fps: Int
         var hdr: Bool
+        var log: Bool
         var hevc: Bool
         var bitrate: Int
         var audioSettings: [String: Any]?
@@ -270,7 +303,7 @@ final class CameraEngine: NSObject {
         sessionQueue.async {
             let old = self.settings
             self.settings = new
-            let formatChanged = old.fps != new.fps || old.hdr != new.hdr || old.sensor != new.sensor
+            let formatChanged = old.fps != new.fps || old.hdr != new.hdr || old.logMode != new.logMode || old.sensor != new.sensor
             if formatChanged {
                 self.applyFormat(resetZoom: false)
             } else if old.stabilization != new.stabilization {
@@ -309,7 +342,17 @@ final class CameraEngine: NSObject {
     private static let yuvFormats: Set<OSType> = [
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
         kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
     ]
+
+    static func is422(_ f: OSType) -> Bool {
+        f == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange || f == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+    }
+
+    /// What the encoder gets: 4:2:2 is converted to 10-bit 4:2:0 for HEVC.
+    static func writeFormat(for source: OSType) -> OSType {
+        is422(source) ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : source
+    }
 
     private static func candidates(_ device: AVCaptureDevice) -> [FormatCandidate] {
         device.formats.enumerated().compactMap { pair -> FormatCandidate? in
@@ -320,15 +363,20 @@ final class CameraEngine: NSObject {
             let ranges = f.videoSupportedFrameRateRanges
             var extraModes: [AVCaptureVideoStabilizationMode] = [.cinematic, .cinematicExtended]
             if #available(iOS 18.0, *) { extraModes.append(.cinematicExtendedEnhanced) }
+            var log2 = false
+            if #available(iOS 26.0, *) { log2 = f.supportedColorSpaces.contains(.appleLog2) }
             return FormatCandidate(
                 index: i,
                 size: PixelSize(Int(d.width), Int(d.height)),
                 minFPS: ranges.map(\.minFrameRate).min() ?? 0,
                 maxFPS: ranges.map(\.maxFrameRate).max() ?? 0,
-                isTenBit: sub == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || sub == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                isTenBit: sub == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || sub == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange || is422(sub),
                 supportsHLG: f.supportedColorSpaces.contains(.HLG_BT2020),
                 stabilizationScore: extraModes.filter { f.isVideoStabilizationModeSupported($0) }.count,
-                isBinned: f.isVideoBinned)
+                isBinned: f.isVideoBinned,
+                is422: is422(sub),
+                supportsLog: f.supportedColorSpaces.contains(.appleLog),
+                supportsLog2: log2)
         }
     }
 
@@ -339,7 +387,7 @@ final class CameraEngine: NSObject {
         let rates = FormatChooser.availableFrameRates(cands)
         var fps = settings.fps
         if !rates.contains(fps) { fps = rates.contains(30) ? 30 : (rates.last ?? 30) }
-        guard let choice = FormatChooser.choose(cands, fps: fps, hdr: settings.hdr, sensor: settings.sensor) else { return }
+        guard let choice = FormatChooser.choose(cands, fps: fps, color: settings.color, sensor: settings.sensor) else { return }
         let format = device.formats[choice.index]
         settings.fps = fps
 
@@ -352,8 +400,9 @@ final class CameraEngine: NSObject {
         }
         guard formatSet else { return }
         safely("camera settings") {
-        if choice.hdr, format.supportedColorSpaces.contains(.HLG_BT2020) {
-            device.activeColorSpace = .HLG_BT2020
+        let space = choice.color.captureColorSpace
+        if choice.color != .sdr, format.supportedColorSpaces.contains(space) {
+            device.activeColorSpace = space
         } else if format.supportedColorSpaces.contains(.sRGB) {
             device.activeColorSpace = .sRGB
         }
@@ -379,8 +428,16 @@ final class CameraEngine: NSObject {
         configID += 1
 
         let sub = CMFormatDescriptionGetMediaSubType(format.formatDescription)
-        let pf = videoOutput.availableVideoPixelFormatTypes.contains(sub)
-            ? sub : (choice.hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        let available = videoOutput.availableVideoPixelFormatTypes
+        let tenBit420 = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        let pf: OSType
+        if Self.is422(sub), available.contains(tenBit420) {
+            pf = tenBit420          // log as 4:2:0 straight from the camera if it can
+        } else if available.contains(sub) {
+            pf = sub
+        } else {
+            pf = choice.hdr ? tenBit420 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
         safely("recording pixel format") {
             videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pf]
         }
@@ -472,7 +529,8 @@ final class CameraEngine: NSObject {
 
         let fullSensor = FormatChooser.choose(cands, fps: settings.fps, hdr: false, sensor: .fullSensor)?.sensorMode == .fullSensor
         let hdrOK = cands.contains { $0.isTenBit && $0.supportsHLG && $0.maxFPS >= Double(settings.fps) - 0.01 }
-        let isHDR = device.activeColorSpace == .HLG_BT2020
+        let color = ColorMode.from(device.activeColorSpace)
+        let isHDR = color != .sdr
         let sensor: SensorMode = abs(size.width * 3 - size.height * 4) <= size.height / 50 ? .fullSensor : .standard
         var caps = ManualCaps()
         let fmt = device.activeFormat
@@ -493,6 +551,8 @@ final class CameraEngine: NSObject {
             formatSize: size,
             plan: DualPlan(source: size, main: settings.resolution),
             hdr: isHDR,
+            color: color,
+            colorModes: FormatChooser.availableColorModes(cands, fps: settings.fps),
             sensor: sensor,
             fps: settings.fps,
             fpsOptions: FormatChooser.availableFrameRates(cands),
@@ -732,7 +792,8 @@ final class CameraEngine: NSObject {
     /// clockwise angle (0/90/180/270) that makes the main recording upright.
     func startRecording(rotation: Int) {
         sessionQueue.async {
-            let hevc = self.settings.hevc || self.settings.hdr
+            let color = self.device.map { ColorMode.from($0.activeColorSpace) } ?? .sdr
+            let hevc = self.settings.hevc || color != .sdr
             let codec: AVVideoCodecType = hevc ? .hevc : .h264
             var bitrate = 0
             if self.videoOutput.availableVideoCodecTypesForAssetWriter(writingTo: .mov).contains(codec),
@@ -742,7 +803,7 @@ final class CameraEngine: NSObject {
                 bitrate = rate.intValue
             }
             let audio = self.audioInput == nil ? nil : self.audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov) as? [String: Any]
-            let pending = PendingStart(rotation: rotation, fps: self.settings.fps, hdr: self.device?.activeColorSpace == .HLG_BT2020,
+            let pending = PendingStart(rotation: rotation, fps: self.settings.fps, hdr: color != .sdr, log: color.isLog,
                                        hevc: hevc, bitrate: bitrate, audioSettings: audio,
                                        hasAudio: self.audioInput != nil, startTime: CMClockGetTime(self.syncClock))
             self.dataQueue.async {
@@ -803,7 +864,7 @@ final class CameraEngine: NSObject {
     }
 
     private func beginRecording(_ p: PendingStart, plan: DualPlan) {
-        let config = RecorderConfig(plan: plan, roles: RecordingRoles(rotation: p.rotation), fps: p.fps, hdr: p.hdr,
+        let config = RecorderConfig(plan: plan, roles: RecordingRoles(rotation: p.rotation), fps: p.fps, hdr: p.hdr, log: p.log,
                                     hevc: p.hevc, recommendedBitrate: p.bitrate,
                                     audioSettings: p.audioSettings, audioFormatHint: audioInput == nil ? nil : audioHint)
         do {
@@ -825,8 +886,10 @@ final class CameraEngine: NSObject {
         plan = p
         planResolution = wantedResolution
         pixelFormat = format
-        mainPool = p.mainIsPassThrough ? nil : FrameCropper.makePool(size: p.mainOutput, pixelFormat: format)
-        secondPool = FrameCropper.makePool(size: p.secondOutput, pixelFormat: format)
+        let out = Self.writeFormat(for: format)
+        mainPassThrough = p.mainIsPassThrough && out == format
+        mainPool = mainPassThrough ? nil : FrameCropper.makePool(size: p.mainOutput, pixelFormat: out)
+        secondPool = FrameCropper.makePool(size: p.secondOutput, pixelFormat: out)
     }
 
     fileprivate func handleVideo(_ sample: CMSampleBuffer) {
@@ -856,7 +919,7 @@ final class CameraEngine: NSObject {
         if let second, !hasPreviewOutput { frameSink?.show(second, at: time) }
 
         guard recording, let recorder else { return }
-        let main: CVPixelBuffer? = plan.mainIsPassThrough
+        let main: CVPixelBuffer? = mainPassThrough
             ? pixels
             : mainPool.flatMap { cropper.render(pixels, crop: plan.mainCrop, from: $0) }
         recorder.appendVideo(main: main, second: second, at: time)
@@ -890,7 +953,7 @@ final class CameraEngine: NSObject {
             let p = DualPlan(source: size, main: .hd1080)
             previewPlan = p
             previewFormat = format
-            previewPool = FrameCropper.makePool(size: p.secondOutput, pixelFormat: format, minimumCount: 4)
+            previewPool = FrameCropper.makePool(size: p.secondOutput, pixelFormat: Self.writeFormat(for: format), minimumCount: 4)
         }
         guard let plan = previewPlan, let pool = previewPool,
               let second = previewCropper.render(pixels, crop: plan.secondCrop, from: pool) else { return }

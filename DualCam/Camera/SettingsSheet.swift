@@ -16,15 +16,18 @@ struct SettingsSheet: View {
                     Picker("Frame rate", selection: binding(\.fps)) {
                         ForEach(model.info?.fpsOptions ?? [30], id: \.self) { Text("\($0) fps").tag($0) }
                     }
-                    Toggle("HDR video (HLG)", isOn: binding(\.hdr))
-                        .disabled(model.info?.hdrAvailable == false)
+                    Picker("Colour", selection: Binding(get: { model.settings.color }, set: { model.setColor($0) })) {
+                        ForEach(model.info?.colorModes ?? [.sdr, .hlg], id: \.self) { c in
+                            Text(c == .hlg ? "HDR (HLG)" : c.rawValue).tag(c)
+                        }
+                    }
                     Picker("Stabilization", selection: binding(\.stabilization)) {
                         ForEach(StabilizationChoice.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
                 } header: {
                     Text("Recording")
                 } footer: {
-                    Text("Frame rates and HDR that your camera can't do with the current settings fall back automatically. Cinematic and Enhanced stabilization crop in a little more for a steadier picture.")
+                    Text("Frame rates, HDR and Log that your camera can't do with the current settings fall back automatically (Log 2 → Log → HDR → SDR). Log is a flat, grey picture made for colour grading. Cinematic and Enhanced stabilization crop in a little more for a steadier picture.")
                 }
 
                 Section {
@@ -44,10 +47,10 @@ struct SettingsSheet: View {
                         Text("High Efficiency (HEVC)").tag(true)
                         Text("Most Compatible (H.264)").tag(false)
                     }
-                    .disabled(model.settings.hdr)
+                    .disabled(model.settings.color != .sdr)
                     Toggle("Grid", isOn: $model.gridOn)
                 } footer: {
-                    Text(model.settings.hdr ? "HDR video is always HEVC." : "")
+                    Text(model.settings.color != .sdr ? "HDR and Log video are always 10-bit HEVC." : "")
                 }
 
                 if let info = model.info {
@@ -63,7 +66,7 @@ struct SettingsSheet: View {
                             row("Vertical (main)", "\(m.height)×\(m.width)")
                             row("Horizontal", "\(s.height)×\(s.width)")
                         }
-                        row("Colour", info.hdr ? "HDR · HLG BT.2020 · 10-bit" : "SDR · BT.709")
+                        row("Colour", info.color == .hlg ? "HDR · HLG BT.2020 · 10-bit" : info.color.isLog ? "\(info.color.rawValue) · 10-bit" : "SDR · BT.709")
                         row("Stabilization", info.stabilization)
                         row("Horizontal preview", model.windowSource.rawValue)
                     }

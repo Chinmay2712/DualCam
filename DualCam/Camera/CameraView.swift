@@ -92,10 +92,12 @@ struct CameraView: View {
                 .disabled(model.info?.hasTorch == false)
                 Spacer()
                 if !(model.isRecording || model.isStarting) {
-                    textButton("HDR", active: model.info?.hdr ?? model.settings.hdr, struck: !(model.info?.hdr ?? model.settings.hdr)) {
-                        model.change { $0.hdr.toggle() }
+                    let color = model.info?.color ?? model.settings.color
+                    textButton(color == .appleLog2 ? "LOG2" : color == .appleLog ? "LOG" : "HDR",
+                               active: color != .sdr, struck: color == .sdr) {
+                        model.cycleColor()
                     }
-                    .disabled(model.info?.hdrAvailable == false)
+                    .disabled((model.info?.colorModes.count ?? 2) < 2)
                     textButton(model.settings.resolution.rawValue, active: false) {
                         model.change { $0.resolution = $0.resolution == .uhd4K ? .hd1080 : .uhd4K }
                     }
@@ -120,7 +122,7 @@ struct CameraView: View {
     private var summaryLine: some View {
         Group {
             if let s = model.recordingSummary, let info = model.info, !model.isRecording {
-                Text("Vertical \(s.vertical) · Horizontal \(s.horizontal) · \(info.hdr ? "HDR" : "SDR") · \(info.stabilization)")
+                Text("Vertical \(s.vertical) · Horizontal \(s.horizontal) · \(info.color.rawValue) · \(info.stabilization)")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.85))
                     .padding(.horizontal, 10).padding(.vertical, 4)
